@@ -1,0 +1,74 @@
+# CONTOH disusun ulang. Sesuaikan volumes, ports, dan perintah superset-init.
+x-superset: &superset
+  image: <IMAGE>:6.1.0
+  env_file: .env
+  extra_hosts:
+    - "host.docker.internal:host-gateway"
+  volumes:
+    - ./superset_config.py:/app/superset_home/superset_config.py:ro
+    - ./pythonpath:/app/pythonpath:ro
+    - ./ldap-ca.crt:/app/superset_home/ldap-ca.crt:ro
+  environment:
+    SUPERSET_CONFIG_PATH: /app/superset_home/superset_config.py
+
+services:
+  redis:
+    image: redis:7
+    volumes:
+      - redisdata:/data
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+
+  superset-init:
+    <<: *superset
+    command: ["/bin/sh", "-c", "superset db upgrade && superset init"]   # sesuaikan
+    depends_on:
+      redis:
+        condition: service_healthy
+
+  superset:
+    <<: *superset
+    ports:
+      - "127.0.0.1:8088:8088"        # hanya localhost, nginx yang di depan
+    depends_on:
+      redis:
+        condition: service_healthy
+      superset-init:
+        condition: service_completed_successfully
+    restart: unless-stopped
+
+  superset-worker:
+    <<: *superset
+    command: ["celery", "--app=superset.tasks.celery_app:app", "worker", "--pool=prefork", "-O", "fair", "-c", "4"]
+    shm_size: "1gb"
+    depends_on:
+      redis:
+        condition: service_healthy
+      superset-init:
+        condition: service_completed_successfully
+    restart: unless-stopped
+    healthcheck:                      # lihat bagian 13: healthcheck bawaan image salah untuk worker
+      test: ["CMD-SHELL", "celery -A superset.tasks.celery_app:app inspect ping -d celery@$$HOSTNAME"]
+      interval: 60s
+      timeout: 30s
+      retries: 3
+      start_period: 60s
+
+  superset-beat:
+    <<: *superset
+    command: ["celery", "--app=superset.tasks.celery_app:app", "beat", "--pidfile", "/tmp/celerybeat.pid", "--schedule", "/tmp/celerybeat-schedule"]
+    depends_on:
+      redis:
+        condition: service_healthy
+      superset-init:
+        condition: service_completed_successfully
+    restart: unless-stopped
+    healthcheck:
+      disable: true
+
+volumes:
+  redisdata:

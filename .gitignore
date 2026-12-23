@@ -1,0 +1,15 @@
+# Rahasia dan data
+.env
+*.key
+*.pem
+*.crt
+*.rar
+*.dump
+*.sql.gz
+# Paket dan hasil build
+wheelhouse*/
+src/
+*.whl
+*.tar.gz
+# Cadangan
+*.bak*

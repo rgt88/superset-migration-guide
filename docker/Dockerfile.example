@@ -1,0 +1,107 @@
+# CONTOH. Sesuaikan versi dan paket dengan lingkungan Anda.
+# Dibangun tanpa internet: wheelhouse/, wheelhouse2/, src/ disiapkan di laptop (lihat README bagian 5).
+# ===== Tahap 1: bangun dan tambal =====
+FROM apache/superset:6.1.0-py311 AS build
+
+ARG UV_CACHE_DIR=/tmp/uv-cache
+ARG UV_HTTP_TIMEOUT=300
+
+USER root
+
+# 1) Tambal paket OS + alat kompilasi python-ldap + font untuk laporan
+RUN apt-get update \
+    && apt-get upgrade -y \
+    && apt-get install -y --no-install-recommends \
+        libldap2-dev libsasl2-dev gcc python3-dev \
+        fonts-noto-core fonts-noto-color-emoji \
+    && apt-mark manual libldap-2.5-0 libsasl2-2 \
+    && rm -rf /var/lib/apt/lists/*
+
+# 2) Driver sumber data tambahan (contoh: Netezza)
+RUN uv pip install --python /app/.venv/bin/python --no-deps \
+        "nzalchemy==11.0.2" "nzpy==1.15" "scramp==1.1.0" asn1crypto
+
+# 3) Paket Python dari wheelhouse (diunduh di laptop)
+COPY wheelhouse/ /tmp/wheelhouse/
+RUN uv pip install --python /app/.venv/bin/python --no-deps --no-index \
+        /tmp/wheelhouse/*.whl \
+    && rm -rf /tmp/wheelhouse /tmp/uv-cache
+
+# 3b) pyarrow dan paramiko versi baru. NumPy, pandas, SQLAlchemy SENGAJA tidak diubah.
+COPY wheelhouse2/ /tmp/wheelhouse2/
+RUN uv pip install --python /app/.venv/bin/python --no-deps --no-index \
+        /tmp/wheelhouse2/*.whl \
+    && rm -rf /tmp/wheelhouse2 /tmp/uv-cache \
+    && /app/.venv/bin/python -c "\
+import numpy, pandas, pyarrow, paramiko, sshtunnel, sqlalchemy as sa; \
+assert pyarrow.__version__ == '23.0.1', pyarrow.__version__; \
+assert paramiko.__version__.startswith('5.'), paramiko.__version__; \
+assert numpy.__version__.startswith('1.26'), numpy.__version__; \
+assert pandas.__version__.startswith('2.1'), pandas.__version__; \
+assert sa.__version__.startswith('1.4'), sa.__version__; \
+paramiko.SSHClient(); \
+df = pandas.DataFrame({'a': [1, 2], 'b': ['x', 'y']}); \
+e = sa.create_engine('sqlite://'); \
+df.to_sql('t', e, index=False); \
+assert len(pandas.read_sql('select * from t', e)) == 2; \
+print('PYARROW-PARAMIKO OK')"
+
+# 4) python-ldap dari sumber. 'set -e' membuat build BERHENTI jika gagal.
+COPY src/ /tmp/src/
+RUN set -e; \
+    test "$(ls /tmp/src/*.tar.gz | wc -l)" = "1"; \
+    uv pip install --python /app/.venv/bin/python --no-deps --no-build-isolation --no-index \
+        /tmp/src/*.tar.gz; \
+    /app/.venv/bin/python -c "import ldap; print('LDAP OK', ldap.__version__)"; \
+    find / -xdev -type d -name slapdtest -prune -exec rm -rf {} + 2>/dev/null || true; \
+    rm -rf /tmp/src /tmp/uv-cache /root/.cache /app/superset_home/.cache; \
+    echo "SLAPDTEST-BERSIH"
+
+# 5) Buang alat kompilasi
+RUN apt-get purge -y --auto-remove gcc python3-dev libc6-dev linux-libc-dev \
+        libldap2-dev libsasl2-dev \
+    && rm -rf /var/lib/apt/lists/*
+
+# 6) Buang alat paket Python SISTEM (bukan yang di venv Superset)
+RUN grep -q "include-system-site-packages = false" /app/.venv/pyvenv.cfg \
+    && SP=/usr/local/lib/python3.11/site-packages \
+    && rm -rf $SP/pip $SP/pip-*.dist-info $SP/setuptools $SP/setuptools-*.dist-info \
+              $SP/wheel $SP/wheel-*.dist-info $SP/pkg_resources \
+              $SP/_distutils_hack $SP/distutils-precedence.pth \
+              /usr/local/lib/python3.11/ensurepip/_bundled/*.whl \
+              /usr/local/bin/pip /usr/local/bin/pip3 /usr/local/bin/pip3.11 /usr/local/bin/wheel \
+    && echo "PYTHON-SISTEM-BERSIH"
+
+# 6c) Buang pip dari venv (tidak dipakai saat Superset berjalan)
+RUN rm -rf /app/.venv/lib/python3.11/site-packages/pip \
+           /app/.venv/lib/python3.11/site-packages/pip-*.dist-info \
+           /app/.venv/bin/pip /app/.venv/bin/pip3 /app/.venv/bin/pip3.11 \
+    && echo "PIP-VENV-BERSIH"
+
+# 7) Buang uv (paling akhir)
+RUN rm -f /usr/local/bin/uv /usr/local/bin/uvx /app/.venv/bin/uv /app/.venv/bin/uvx; true
+
+# 8) Uji impor: build gagal bila ada library yang rusak
+RUN /app/.venv/bin/python -c "\
+import ldap, psycopg2, nzpy, PIL, jwt, cryptography, OpenSSL, pyarrow, paramiko, sshtunnel, superset, flask_appbuilder; \
+print('import OK')"
+
+# ===== Tahap 2: image akhir satu layer =====
+FROM scratch
+COPY --from=build / /
+
+# Salin ENV dari: docker inspect apache/superset:6.1.0-py311  (PATH, LANG, PYTHON_VERSION, dst.)
+ENV PATH=/app/.venv/bin:/usr/local/bin:/usr/local/sbin:/usr/sbin:/usr/bin:/sbin:/bin \
+    LANG=C.UTF-8 \
+    SUPERSET_HOME=/app/superset_home \
+    HOME=/app/superset_home \
+    SUPERSET_ENV=production \
+    FLASK_APP="superset.app:create_app()" \
+    PYTHONPATH=/app/pythonpath \
+    SUPERSET_PORT=8088
+
+WORKDIR /app
+EXPOSE 8088
+HEALTHCHECK CMD /app/docker/docker-healthcheck.sh
+USER superset
+CMD ["/app/docker/entrypoints/run-server.sh"]
